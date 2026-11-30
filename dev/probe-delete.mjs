@@ -1,7 +1,9 @@
 /**
  * Exercises deleteVersions against a synthetic npm cache root: an installed
  * version, a cache-only version whose tarball shares one content blob with an
- * unrelated package, and a protected latest version.
+ * unrelated package, and the newest-version guard. The guard depends on the
+ * global npm area: with no global install the newest npx copy is protected,
+ * with one it is a spare copy and must be deletable.
  */
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
@@ -74,12 +76,15 @@ const before = {
   blobBytes: (await stat(blobPath(uniqueDigest))).size,
 }
 
-// The latest version must be refused.
-const guard = await deleteVersions({ versions: ['9.9.9'] })
-console.log('guard:', JSON.stringify(guard))
+/** No global roots: this probe must not look at the real machine's installs. */
+const noGlobals = { globalRoots: [] }
+
+// Without a global npm install the newest npx copy is refused.
+const guard = await deleteVersions({ versions: ['9.9.9'] }, noGlobals)
+console.log('guard (no npm install):', JSON.stringify(guard))
 
 // Cache-only cleanup: only 9.9.8 entries and its exclusive blob go.
-const result = await deleteVersions({ mode: 'cache', versions: ['9.9.8'] })
+const result = await deleteVersions({ mode: 'cache', versions: ['9.9.8'] }, noGlobals)
 console.log('delete 9.9.8:', JSON.stringify(result))
 
 const afterOne = await readFile(indexOne, 'utf8')
@@ -98,11 +103,21 @@ const report = {
 console.log(JSON.stringify(report, null, 2))
 
 // Deleting an installed version removes its directory and cache entry.
-const second = await deleteVersions({ versions: ['9.9.7'] })
+const second = await deleteVersions({ versions: ['9.9.7'] }, noGlobals)
 console.log('delete 9.9.7:', JSON.stringify(second))
 console.log('installed dir gone:', !existsSync(path.join(root, '_npx', 'aaaaaaaaaaaaaaaa')))
 console.log('installed blob gone:', !existsSync(blobPath(installedDigest)))
 console.log('latest dir kept:', existsSync(path.join(root, '_npx', 'bbbbbbbbbbbbbbbb')))
+
+// With a global npm install present the newest npx copy is only a spare, so
+// deleting it must be accepted.
+const globalRoot = path.join(root, '_global', 'node_modules')
+const globalPackage = path.join(globalRoot, '@deepseek-ai', 'dsh')
+await mkdir(globalPackage, { recursive: true })
+await writeFile(path.join(globalPackage, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.9.6' }))
+const withNpm = await deleteVersions({ versions: ['9.9.9'] }, { globalRoots: [globalRoot] })
+console.log('delete 9.9.9 (npm installed):', JSON.stringify(withNpm))
+console.log('latest dir gone once npm covers it:', !existsSync(path.join(root, '_npx', 'bbbbbbbbbbbbbbbb')))
 
 const files = await readdir(root)
 console.log('root entries:', files)

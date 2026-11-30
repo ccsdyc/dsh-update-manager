@@ -26,16 +26,16 @@ const baseRow = (version, running) => ({
 
 const registry = { ok: true, rc: '0.2.1-rc.5', alpha: '0.2.2-alpha.3', registry: 'test', tags: {} }
 
-function inventoryFor(runningVersion, upgrading = null) {
+function inventoryFor(runningVersion, upgrading = null, globals = [], kind = 'npx') {
   return {
     ok: true,
     measured: true,
     rows: [baseRow('0.2.2-alpha.3', runningVersion === '0.2.2-alpha.3'), baseRow('0.2.2-alpha.2', runningVersion === '0.2.2-alpha.2')],
-    globals: [],
+    globals,
     cacheRoots: [],
     totals: { reclaimableBytes: 0, cacheOnly: 0, cacheBytes: 0, installBytes: 0 },
     runtime: {
-      kind: 'npx',
+      kind,
       hash: runningVersion === '0.2.2-alpha.3' ? 'f952829a1b7f9589' : 'bd325e168b7188a4',
       version: runningVersion,
       pid: 4242,
@@ -154,6 +154,9 @@ function render(inventory, busy = null, desktop = null, dismissed = {}, pickedAr
   let upgradeButton = null
   let confirmButton = null
   let titleNode = null
+  const notes = []
+  const paths = []
+  const runningBadges = []
   const buttons = []
   const dialogLines = []
   walk(tree, (node) => {
@@ -181,6 +184,11 @@ function render(inventory, busy = null, desktop = null, dismissed = {}, pickedAr
     if (typeof cls === 'string' && cls.split(' ').includes('dshvm-badge-latest')) {
       latestBadge = (node.children ?? []).filter((child) => typeof child === 'string').join('')
     }
+    if (typeof cls === 'string' && cls.split(' ').includes('dshvm-badge-running')) {
+      runningBadges.push((node.children ?? []).filter((child) => typeof child === 'string').join(''))
+    }
+    if (typeof cls === 'string' && cls.split(' ').includes('dshvm-note')) notes.push(textOf(node))
+    if (typeof cls === 'string' && cls.split(' ').includes('dshvm-path')) paths.push(textOf(node))
     if (typeof cls === 'string' && cls.split(' ').includes('dshvm-btn') && (node.children ?? []).flat(Infinity).includes('升级')) {
       upgradeButton = node
     }
@@ -195,7 +203,7 @@ function render(inventory, busy = null, desktop = null, dismissed = {}, pickedAr
       }
     }
   })
-  return { status, action, dialogTitle, dialogStatus, dialogLines, restartButton, desktopDot, latestBadge, upgradeButton, confirmButton, buttons, title: titleNode === null ? null : textOf(titleNode) }
+  return { status, action, dialogTitle, dialogStatus, dialogLines, restartButton, desktopDot, latestBadge, upgradeButton, confirmButton, buttons, notes, paths, runningBadges, title: titleNode === null ? null : textOf(titleNode) }
 }
 
 /** Every string inside a rendered subtree, in order. */
@@ -358,6 +366,85 @@ check(
   'cache clean: confirming posts to the delete route',
   confirmUrls.includes('/dsh-versions/delete') && !confirmUrls.includes('/dsh-versions/upgrade'),
   confirmUrls.join(', ') || 'no request',
+)
+
+/* npm area: several global installs ------------------------------------- */
+
+// Two npm prefixes can hold a dsh copy at once (an old default prefix plus the
+// current one). The panel must say where each channel lives and how many global
+// installs exist, instead of only a bare "installed" badge.
+const twoGlobals = [
+  { version: '0.2.1-rc.5', directory: 'C:\\Users\\x\\AppData\\Roaming\\npm\\node_modules\\@deepseek-ai\\dsh' },
+  { version: '0.2.2-alpha.3', directory: 'D:\\node-v26.13.1\\node_modules\\@deepseek-ai\\dsh' },
+]
+const npmPanel = render(inventoryFor('0.2.2-alpha.3', null, twoGlobals, 'npm'), null, null, {}, 'npm')
+check(
+  'npm area: reports how many global installs exist',
+  npmPanel.notes.some((text) => text.includes('检测到 2 个全局安装')),
+  npmPanel.notes.join(' | '),
+)
+check(
+  'npm area: shows each global directory',
+  npmPanel.paths.includes(twoGlobals[0].directory) && npmPanel.paths.includes(twoGlobals[1].directory),
+  npmPanel.paths.join(' | '),
+)
+check(
+  'npm area: marks the channel this process booted from as running',
+  npmPanel.runningBadges.includes('运行中'),
+  npmPanel.runningBadges.join(' | ') || 'none',
+)
+
+// The newest npx copy is only protected while npm has nothing installed. Both
+// rows below are outside the published channels, so each is a VersionRow.
+const npxPanel = (npmInstalled) => {
+  const inventory = inventoryFor('0.2.2-alpha.2', null, npmInstalled ? twoGlobals : [], 'npx')
+  return render({
+    ...inventory,
+    rows: [
+      { ...baseRow('0.2.2-alpha.2', false), latest: false },
+      { ...baseRow('0.2.2-alpha.1', false), latest: true },
+    ],
+  })
+}
+const deleteCount = (panel) => panel.buttons.filter((entry) => entry.text === '删除').length
+check(
+  'npx area: the newest copy keeps its delete button while npm has an install',
+  deleteCount(npxPanel(true)) === 2,
+  `buttons: ${deleteCount(npxPanel(true))}`,
+)
+check(
+  'npx area: the newest copy has no delete button without npm',
+  deleteCount(npxPanel(false)) === 1,
+  `buttons: ${deleteCount(npxPanel(false))}`,
+)
+
+// The newest npx copy normally shows up as a channel row (it is the registry's
+// newest alpha), so that row must offer delete too once npm covers it.
+const channelPanel = (npmInstalled) => {
+  const inventory = inventoryFor('0.2.2-alpha.0', null, npmInstalled ? twoGlobals : [], 'npx')
+  return render(
+    {
+      ...inventory,
+      rows: [
+        { ...baseRow('0.2.2-alpha.3', false), latest: true },
+        { ...baseRow('0.2.2-alpha.2', false), latest: false },
+      ],
+    },
+    null,
+    null,
+    {},
+    'npx',
+  )
+}
+check(
+  'npx channel row: delete offered while npm covers the newest copy',
+  deleteCount(channelPanel(true)) === 2,
+  `buttons: ${deleteCount(channelPanel(true))}`,
+)
+check(
+  'npx channel row: no delete without npm',
+  deleteCount(channelPanel(false)) === 1,
+  `buttons: ${deleteCount(channelPanel(false))}`,
 )
 
 if (failures.length > 0) {

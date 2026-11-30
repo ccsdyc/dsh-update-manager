@@ -56,6 +56,8 @@ window.__ModuleLoader__.load({
       'section.missing': '未安装',
       'section.others': '其他已安装的 npx 版本',
       'section.roots': '已检查的目录',
+      'npm.globals': '检测到 {count} 个全局安装',
+      'npm.globalsHint': '升级只替换其中一个目录',
       'area.npm': 'npm',
       'area.npx': 'npx',
       'area.desktop': '桌面版',
@@ -105,6 +107,7 @@ window.__ModuleLoader__.load({
       'upgrade.doneNpm': 'npm 已升级到 {version}。',
       'upgrade.doneNpx': 'npx 已安装 {version}。',
       'upgrade.failed': '{version} 升级失败：{message}',
+      'upgrade.failedLog': '完整日志：{log}',
       'upgrade.confirmRestartTitle': '升级到 {version} 并重启？',
       'upgrade.confirmRestartBody': '安装完成后会关闭当前服务并启动新版本；重启会中断正在进行中的任务。',
       'upgrade.confirmRestartOk': '升级并重启',
@@ -135,6 +138,7 @@ window.__ModuleLoader__.load({
       'confirm.title': '确认删除 {version}？',
       'confirm.body': '将删除该版本的安装目录与相关缓存，释放约 {size}。此操作不可撤销。',
       'confirm.bodyNoSize': '将删除 {version} 的安装目录与相关缓存。此操作不可撤销。',
+      'confirm.latestNpx': 'npx 里最新的一份会被删除；npm 中已安装的版本不受影响，仍可继续使用。',
       'confirm.cleanTitle': '清理缓存残留？',
       'confirm.cleanBody': '将清理 {count} 个版本的缓存条目，释放约 {size}。已安装的版本不受影响。',
       'confirm.cancel': '取消',
@@ -147,7 +151,7 @@ window.__ModuleLoader__.load({
       'error.scan': '扫描失败：{message}',
       'error.retry': '重试',
       'empty.orphan': '没有其他已安装的 npx 版本。',
-      'note.protected': 'npm 区只提供升级，不提供删除；npx 区可删除旧版本，但最新版与正在运行的版本不可删除。',
+      'note.protected': 'npm 区只提供升级，不提供删除；npx 区可删除旧版本，最新版仅在 npm 没有任何安装时才不可删除。',
       'tip.button': '打赏作者',
       'tip.title': '打赏作者',
       'tip.hint': '微信扫码，请作者喝杯咖啡，或给他的植发基金募捐一笔~',
@@ -176,6 +180,8 @@ window.__ModuleLoader__.load({
       'section.missing': 'not installed',
       'section.others': 'Other installed npx versions',
       'section.roots': 'Directories checked',
+      'npm.globals': '{count} global installs detected',
+      'npm.globalsHint': 'an upgrade replaces only one of them',
       'area.npm': 'npm',
       'area.npx': 'npx',
       'area.desktop': 'Desktop',
@@ -225,6 +231,7 @@ window.__ModuleLoader__.load({
       'upgrade.doneNpm': 'npm upgraded to {version}.',
       'upgrade.doneNpx': 'npx installed {version}.',
       'upgrade.failed': '{version} upgrade failed: {message}',
+      'upgrade.failedLog': 'Full log: {log}',
       'upgrade.confirmRestartTitle': 'Upgrade to {version} and restart?',
       'upgrade.confirmRestartBody': 'When the install finishes, the current service is closed and the new version is started. The restart interrupts any task that is still running.',
       'upgrade.confirmRestartOk': 'Upgrade and restart',
@@ -255,6 +262,7 @@ window.__ModuleLoader__.load({
       'confirm.title': 'Delete {version}?',
       'confirm.body': 'This removes the install directory and its cache entries, releasing about {size}. It cannot be undone.',
       'confirm.bodyNoSize': 'This removes the install directory and its cache entries for {version}. It cannot be undone.',
+      'confirm.latestNpx': 'The newest npx copy is deleted; the global npm install is untouched and stays usable.',
       'confirm.cleanTitle': 'Clean cache leftovers?',
       'confirm.cleanBody': 'This removes cache entries for {count} versions, releasing about {size}. Installed versions are untouched.',
       'confirm.cancel': 'Cancel',
@@ -267,7 +275,7 @@ window.__ModuleLoader__.load({
       'error.scan': 'Scan failed: {message}',
       'error.retry': 'Retry',
       'empty.orphan': 'No other installed npx versions.',
-      'note.protected': 'The npm area only upgrades and never deletes; the npx area can delete old versions, but never the newest or the running one.',
+      'note.protected': 'The npm area only upgrades and never deletes; the npx area can delete old versions — the newest one is kept only while npm has no install.',
       'tip.button': 'Tip the developer',
       'tip.title': 'Tip the developer',
       'tip.hint': 'Buy the author a coffee via PayPal — or chip in for his hair transplant fund~',
@@ -797,7 +805,7 @@ window.__ModuleLoader__.load({
     }
 
     /** One registry row: channel, version, state, and its upgrade action. */
-    function ChannelRow({ channel, version, target, area, versions, running, busy, onUpgrade, t }) {
+    function ChannelRow({ channel, version, target, area, versions, running, paths = [], busy, onUpgrade, onDelete = null, t }) {
       if (version === null) {
         return h(
           'div',
@@ -841,6 +849,22 @@ window.__ModuleLoader__.load({
           )
         : null
 
+      // An installed npx channel copy can be deleted like any other row: the
+      // channel row is where the newest copy shows up, so it must offer the
+      // same action the "other versions" rows do.
+      const remove = onDelete === null
+        ? null
+        : h(
+            'button',
+            {
+              type: 'button',
+              className: 'dshvm-btn dshvm-btn-danger',
+              disabled: busy !== null,
+              onClick: () => onDelete(),
+            },
+            t('action.delete'),
+          )
+
       return h(
         'div',
         { className: 'dshvm-row' },
@@ -854,21 +878,34 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dshvm-version' }, version),
             badges.map(([kind, label]) => h('span', { key: kind, className: `dshvm-badge dshvm-badge-${kind}` }, label)),
           ),
+          // Where this version is installed: several global prefixes can hold a
+          // copy at once, and "installed" alone does not say which directory.
+          paths.length === 0
+            ? null
+            : h(
+                'div',
+                { className: 'dshvm-meta' },
+                paths.map((directory) => h('span', { key: directory, className: 'dshvm-path', title: directory }, directory)),
+              ),
           channelCurrent === null
             ? null
             : h('div', { className: 'dshvm-meta' }, t('row.newestInstalled', { area, version: channelCurrent })),
         ),
         action,
+        remove,
       )
     }
 
-    /** One installed npx version row with its delete action. */
-    function VersionRow({ row, t, onDelete, busy }) {
+    /**
+     * One installed npx version row with its delete action. The newest copy is
+     * protected only while npm has no global install to fall back on.
+     */
+    function VersionRow({ row, t, onDelete, busy, npmInstalled }) {
       const badges = []
       if (row.latest) badges.push(['latest', t('badge.latest')])
       if (row.running) badges.push(['running', t('badge.running')])
       if (!row.installed) badges.push(['cacheOnly', t('badge.cacheOnly')])
-      const deletable = !row.latest && !row.running
+      const deletable = !row.running && (!row.latest || npmInstalled)
       return h(
         'div',
         { className: 'dshvm-row' },
@@ -1301,11 +1338,19 @@ window.__ModuleLoader__.load({
               setBusy(null)
             }
           } catch (error) {
-            const tail = String(error.payload?.output ?? '').trim().split('\n').slice(-2).join(' · ')
+            const payload = error?.payload ?? {}
+            // The Host names the first line that explains the failure (a Node
+            // fatal error puts its cause first and its native stack last) and
+            // saves the complete output to a log file next to the restart log.
+            const message =
+              String(payload.message ?? '').trim() ||
+              String(payload.output ?? '').trim().split('\n').slice(-2).join(' · ') ||
+              String(error?.message ?? error)
+            const log = typeof payload.log === 'string' && payload.log !== '' ? payload.log : ''
             setBusy(null)
             setNotice({
               kind: 'error',
-              text: t('upgrade.failed', { version, message: tail || String(error?.message ?? error) }),
+              text: `${t('upgrade.failed', { version, message })}${log === '' ? '' : ` ${t('upgrade.failedLog', { log })}`}`,
             })
           }
         },
@@ -1374,6 +1419,8 @@ window.__ModuleLoader__.load({
       const rows = inventory?.rows ?? []
       const installed = rows.filter((row) => row.installed)
       const globals = inventory?.globals ?? []
+      /** A global install covers the npx area's newest copy. */
+      const npmInstalled = globals.length > 0
       const npmVersions = globals.map((entry) => entry.version)
       const npxVersions = installed.map((row) => row.version)
       const runningVersions = installed.filter((row) => row.running).map((row) => row.version)
@@ -1393,6 +1440,12 @@ window.__ModuleLoader__.load({
             ? npxRunning
             : null
       const runtimeCanRestart = runtime?.canRestart === true
+      // The npm area is keyed by channel, not by directory: "running" there
+      // means this process booted from a global install of that version.
+      const npmRunningVersion = runningKind === 'npm' && runningVersion !== null ? runningVersion : null
+      /** Every global directory that holds `version` (several prefixes can). */
+      const globalPathsFor = (version) =>
+        globals.filter((entry) => entry.version === version).map((entry) => entry.directory)
       /** The plugin's own version, read by the Host from its package.json. */
       const pluginVersion =
         typeof runtime?.pluginVersion === 'string' && runtime.pluginVersion !== '' ? runtime.pluginVersion : null
@@ -1518,9 +1571,11 @@ window.__ModuleLoader__.load({
           versions: [row.version],
           title: row.installed ? t('confirm.title', { version: row.version }) : t('confirm.cleanTitle'),
           body: row.installed
-            ? row.measured
-              ? t('confirm.body', { version: row.version, size: formatBytes(row.bytes) })
-              : t('confirm.bodyNoSize', { version: row.version })
+            ? row.latest && npmInstalled
+              ? t('confirm.latestNpx')
+              : row.measured
+                ? t('confirm.body', { version: row.version, size: formatBytes(row.bytes) })
+                : t('confirm.bodyNoSize', { version: row.version })
             : t('confirm.cleanBody', { count: 1, size: formatBytes(row.bytes) }),
           confirmLabel: row.installed ? t('confirm.ok') : t('action.clean'),
         })
@@ -1681,6 +1736,16 @@ window.__ModuleLoader__.load({
                   ? h(
                       'section',
                       { className: 'dshvm-section' },
+                      globals.length > 1
+                        ? h(
+                            'p',
+                            {
+                              className: 'dshvm-note',
+                              title: globals.map((entry) => `${entry.version}  ${entry.directory}`).join('\n'),
+                            },
+                            `${t('npm.globals', { count: globals.length })} · ${t('npm.globalsHint')}`,
+                          )
+                        : null,
                       h(
                         'div',
                         { className: 'dshvm-list' },
@@ -1694,7 +1759,8 @@ window.__ModuleLoader__.load({
                                 target: 'npm',
                                 area: 'npm',
                                 versions: npmVersions,
-                                running: [],
+                                running: npmRunningVersion === null ? [] : [npmRunningVersion],
+                                paths: globalPathsFor(entry.version),
                                 busy: actionBusy,
                                 onUpgrade: runUpgrade,
                                 t,
@@ -1714,8 +1780,14 @@ window.__ModuleLoader__.load({
                         { className: 'dshvm-list' },
                         channels.length === 0
                           ? h('div', { className: 'dshvm-row' }, h('div', { className: 'dshvm-row-main' }, h('div', { className: 'dshvm-meta' }, channelPlaceholder)))
-                          : channels.map((entry) =>
-                              h(ChannelRow, {
+                          : channels.map((entry) => {
+                              const installedRow =
+                                rows.find((row) => row.installed && row.version === entry.version) ?? null
+                              const canDelete =
+                                installedRow !== null &&
+                                !installedRow.running &&
+                                (!installedRow.latest || npmInstalled)
+                              return h(ChannelRow, {
                                 key: entry.key,
                                 channel: entry.key,
                                 version: entry.version,
@@ -1725,9 +1797,10 @@ window.__ModuleLoader__.load({
                                 running: runningVersions,
                                 busy: actionBusy,
                                 onUpgrade: runUpgrade,
+                                onDelete: canDelete ? () => askDelete(installedRow) : null,
                                 t,
-                              }),
-                            ),
+                              })
+                            }),
                       ),
                       h(
                         'div',
@@ -1746,7 +1819,16 @@ window.__ModuleLoader__.load({
                         : h(
                             'div',
                             { className: 'dshvm-list' },
-                            otherRows.map((row) => h(VersionRow, { key: row.version, row, t, busy: actionBusy !== null, onDelete: askDelete })),
+                            otherRows.map((row) =>
+                              h(VersionRow, {
+                                key: row.version,
+                                row,
+                                t,
+                                busy: actionBusy !== null,
+                                onDelete: askDelete,
+                                npmInstalled,
+                              }),
+                            ),
                           ),
                     )
                   : null,

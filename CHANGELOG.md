@@ -3,6 +3,35 @@
 All notable changes to this plugin are documented here. The format follows
 Keep a Changelog, and versions follow Semantic Versioning.
 
+## [1.3.0] - 2026-11-30
+
+### Added
+
+- The npm area names the directory behind each channel, marks the copy this
+  process booted from as `running`, and reports how many global installs exist
+  when several npm prefixes hold one. Two field machines kept an old default
+  prefix beside the current one, which read as "rc and alpha are both installed".
+- A failed upgrade writes its complete output to
+  `upgrade-<version>-<time>.log` in the plugin log directory (the newest 20 are
+  kept) and the panel shows the single line that explains it. A Node fatal error
+  keeps its cause on the first line of the block and its native stack at the end,
+  so the old "last two lines" message showed addresses like `24: 00007FFA…`.
+- The restart helper is generated as `restart-helper.js` next to the restart log
+  instead of an inline `node -e` script, and the Host logs the refusal reason,
+  the planned command, and the helper PID before spawning it — a helper blocked
+  by endpoint security used to leave no trace at all.
+
+### Changed
+
+- The newest installed npx version is deletable while a global npm install
+  exists; it stays protected only on a machine whose npm area is empty. Both the
+  panel and the delete route apply the rule, and the reclaimable total follows it.
+
+### Fixed
+
+- `scanAll` and `deleteVersions` accept an explicit global-root list, so probes
+  no longer depend on the machine's real npm prefixes.
+
 ## [1.2.0] - 2026-11-27
 
 ### Added

@@ -10,7 +10,7 @@
  * `fetch`; every route first passes the composition's connection trust fence.
  */
 import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
-import { createWriteStream, existsSync, readFileSync, readdirSync } from 'node:fs'
+import { appendFileSync, createWriteStream, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -135,6 +135,26 @@ function safeHomedir() {
   } catch {
     return ''
   }
+}
+
+/**
+ * The directory this plugin keeps its own logs in: the restart log and the
+ * complete output of a failed upgrade. `DSH_HOME/logs` when the harness home is
+ * explicit, otherwise the platform's per-user log location.
+ */
+export function pluginLogDir(options = {}) {
+  const platform = options.platform ?? process.platform
+  const env = options.env ?? process.env
+  const home = options.homedir ?? safeHomedir()
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const dshHome = env.DSH_HOME
+  if (typeof dshHome === 'string' && dshHome !== '') return p.join(dshHome, 'logs')
+  if (platform === 'darwin') return p.join(home, 'Library', 'Logs', 'dsh-update-manager')
+  if (platform === 'win32') {
+    const base = env.LOCALAPPDATA ?? p.join(home, 'AppData', 'Local')
+    return p.join(base, 'dsh-update-manager')
+  }
+  return p.join(home, '.local', 'state', 'dsh-update-manager')
 }
 
 /**
@@ -558,10 +578,18 @@ export async function scanGlobal(options = {}) {
  * Build the full inventory: one row per dsh version found in any npm cache
  * root, merged with its `_npx` installs and its cached tarballs.
  * @param options.measure - compute directory sizes (skipped for delete guards).
+ * @param options.globalRoots - node_modules directories to scan for global
+ *   installs; defaults to this platform's. The probe pins it to a temp root.
  */
 export async function scanAll(options = {}) {
   const measure = options.measure !== false
   const roots = npmCacheRoots().filter(isCacheRoot)
+  // A global npm install covers the npx area: the newest npx copy is then a
+  // spare copy, and only an npx-only machine has to keep it.
+  const globals = (await scanGlobal(options.globalRoots === undefined ? {} : { roots: options.globalRoots })).map(
+    (entry) => ({ ...entry, global: true }),
+  )
+  const npmInstalled = globals.length > 0
   const installs = []
   const cacheByVersion = new Map()
   const rootSummaries = []
@@ -636,13 +664,15 @@ export async function scanAll(options = {}) {
   const installed = list.filter((row) => row.installed)
   if (installed.length > 0) installed[0].latest = true
 
-  const globals = (await scanGlobal()).map((entry) => ({ ...entry, global: true }))
-  const deletable = list.filter((row) => !row.latest && !row.running)
+  // The newest npx copy is only protected while no global install can replace
+  // it; with npm present it is just the newest spare and may be deleted.
+  const deletable = list.filter((row) => !row.running && (!row.latest || npmInstalled))
   return {
     ok: true,
     measured: measure,
     generatedAt: Date.now(),
     platform: process.platform,
+    npmInstalled,
     cacheRoots: rootSummaries,
     rows: list,
     globals,
@@ -667,6 +697,10 @@ const REGISTRY_TTL_MS = 5 * 60 * 1000
 const REGISTRY_TIMEOUT_MS = 15000
 /** Upper bound for one npm/npx install. */
 const UPGRADE_TIMEOUT_MS = 15 * 60 * 1000
+/** How much of a failed command's output is kept, for the log file. */
+const UPGRADE_OUTPUT_TAIL = 200_000
+/** How many upgrade logs survive; older ones are pruned when a new one lands. */
+const UPGRADE_LOG_KEEP = 20
 /** rc and alpha prerelease markers (`0.2.1-rc.5`, `0.2.2-alpha.2`). */
 const RC_VERSION = /-rc(?:[.-]|$)/i
 const ALPHA_VERSION = /-alpha(?:[.-]|$)/i
@@ -861,7 +895,9 @@ function runCommand(command, timeoutMs, env = process.env) {
     let output = ''
     let timedOut = false
     const append = (chunk) => {
-      output = `${output}${String(chunk)}`.slice(-20000)
+      // Keep enough tail to hold a whole Node fatal-error block: its headline
+      // (FATAL ERROR: …) sits at the start, its native stack at the end.
+      output = `${output}${String(chunk)}`.slice(-UPGRADE_OUTPUT_TAIL)
     }
     child.stdout?.on('data', append)
     child.stderr?.on('data', append)
@@ -882,6 +918,82 @@ function runCommand(command, timeoutMs, env = process.env) {
       resolve({ code, output, timedOut })
     })
   })
+}
+
+/** The headline of a crash block: the line that names the real cause. */
+const FATAL_LINE = /^(?:#+\s*)?(?:FATAL(?:\s+ERROR)?|Fatal error|JavaScript heap out of memory)/i
+
+/**
+ * The single most useful line of a failed command's output. A Node fatal error
+ * keeps its cause on the first line of the block and its native stack at the
+ * end, so a two-line tail shows addresses while the reason was cut off.
+ * Exported for the probe.
+ */
+export function firstFailureLine(output) {
+  const lines = String(output ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+  if (lines.length === 0) return ''
+  const fatal = lines.find((line) => FATAL_LINE.test(line) || /heap out of memory/i.test(line))
+  if (fatal !== undefined) return fatal
+  const npmError = lines.find((line) => /^npm (?:err|error)!/i.test(line))
+  if (npmError !== undefined) return npmError
+  const generic = lines.find((line) => /^(?:ERR_|E[A-Z]{2,}\b)/.test(line) || /^(?:Error|ERROR)[:\s]/.test(line))
+  if (generic !== undefined) return generic
+  return lines[0]
+}
+
+/** Where one upgrade's complete output is written. */
+export function upgradeLogPath(version, options = {}) {
+  const platform = options.platform ?? process.platform
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const now = (options.now instanceof Date ? options.now : new Date()).toISOString().replace(/[:.]/g, '-')
+  // Defense in depth: the version already passed SAFE_VERSION, but a file name
+  // must never be able to climb out of the log directory.
+  const safe = String(version ?? 'unknown')
+    .replace(/[^0-9A-Za-z._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+  return p.join(pluginLogDir(options), `upgrade-${safe}-${now}.log`)
+}
+
+/** Keep the newest UPGRADE_LOG_KEEP upgrade logs; everything else is left alone. */
+async function pruneUpgradeLogs(directory) {
+  let names
+  try {
+    names = await readdir(directory)
+  } catch {
+    return
+  }
+  const logs = names.filter((name) => /^upgrade-.*\.log$/i.test(name)).sort().reverse()
+  await Promise.all(logs.slice(UPGRADE_LOG_KEEP).map((name) => unlink(path.join(directory, name)).catch(() => {})))
+}
+
+/**
+ * Persist a failed upgrade's complete output next to the restart log, so the
+ * cause survives the panel's one-line message. Returns the path, or null when
+ * the file cannot be written (the upgrade result itself is unaffected).
+ * `options` reaches `upgradeLogPath` (the probe points it at a temp home).
+ */
+export async function writeUpgradeLog(version, command, result, options = {}) {
+  const file = upgradeLogPath(version, options)
+  const header = [
+    '# dsh-update-manager upgrade log',
+    `time: ${new Date().toISOString()}`,
+    `command: ${command}`,
+    `exit: ${result.code}${result.timedOut ? ' (timed out)' : ''}`,
+    `node: ${process.version} ${process.platform}/${process.arch}`,
+    `first failure line: ${firstFailureLine(result.output)}`,
+    '--- output ---',
+  ].join('\n')
+  try {
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, `${header}\n${result.output}\n`)
+    await pruneUpgradeLogs(path.dirname(file))
+    return file
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -906,16 +1018,35 @@ export async function upgradeVersion(request = {}) {
   upgrading = { target, version, startedAt }
   try {
     const result = await runCommand(command, UPGRADE_TIMEOUT_MS)
+    if (result.code === 0 && !result.timedOut) {
+      return {
+        ok: true,
+        target,
+        version,
+        command,
+        code: result.code,
+        timedOut: false,
+        durationMs: Date.now() - startedAt,
+        output: '',
+        message: '',
+        log: null,
+      }
+    }
+    // The panel shows one line; the whole output goes to a file next to the
+    // restart log so the crash headline is recoverable after the fact.
+    const log = await writeUpgradeLog(version, command, result)
     return {
-      ok: result.code === 0 && !result.timedOut,
+      ok: false,
       target,
       version,
       command,
       code: result.code,
       timedOut: result.timedOut,
       durationMs: Date.now() - startedAt,
-      output: result.output,
-      error: result.timedOut ? 'timeout' : result.code === 0 ? undefined : `exit-${result.code}`,
+      output: result.output.slice(-4000),
+      message: firstFailureLine(result.output),
+      log,
+      error: result.timedOut ? 'timeout' : `exit-${result.code}`,
     }
   } finally {
     upgrading = null
@@ -968,14 +1099,18 @@ export function restartRefusal(state = {}) {
  * the new install with the original command line. It runs outside this process
  * on purpose — the old server must be gone before the new one can bind.
  *
- * Arguments (after `-e`): old pid, cwd, log path, grace ms, probe ms,
- * backoff ms (comma separated), budget ms, exe, argv...
+ * It runs from a generated `.js` file (a long inline `-e` script reads like a
+ * malware loader to endpoint security). Arguments after the script: old pid,
+ * cwd, log path, grace ms, probe ms, backoff ms (comma separated), budget ms,
+ * exe, argv... The `-e` fallback keeps the same argument order by detecting
+ * that the first argument is the script path.
  * Kept as plain CommonJS with string concatenation so nothing is interpolated.
  */
 const RESTART_HELPER = `
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
-const args = process.argv.slice(1)
+const rawArgs = process.argv.slice(1)
+const args = rawArgs.length > 0 && /restart-helper\\.js$/i.test(rawArgs[0]) ? rawArgs.slice(1) : rawArgs
 const oldPid = Number(args[0])
 const cwd = args[1]
 const log = args[2]
@@ -1044,24 +1179,50 @@ async function main() {
 main().catch((error) => { note('restart helper: fatal ' + String(error && error.message || error)); process.exit(1) })
 `
 
+/** Name of the generated helper script that sits next to the restart log. */
+const RESTART_HELPER_FILE = 'restart-helper.js'
+/** First line of the generated file, so a stale one is obvious when read. */
+const RESTART_HELPER_BANNER = '// dsh-update-manager restart helper — generated, do not edit.'
+
 /** Where the helper appends its own and the new server's output. */
 export function restartLogPath(options = {}) {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
-  const home = options.homedir ?? safeHomedir()
   const p = platform === 'win32' ? path.win32 : path.posix
   const dshHome = env.DSH_HOME
-  if (typeof dshHome === 'string' && dshHome !== '') {
-    return p.join(dshHome, 'logs', 'dsh-update-manager-restart.log')
+  const name = typeof dshHome === 'string' && dshHome !== '' ? 'dsh-update-manager-restart.log' : 'restart.log'
+  return p.join(pluginLogDir(options), name)
+}
+
+/**
+ * Append one line to the restart log. Every step the Host itself takes around
+ * a restart lands here, so a helper that never boots still leaves a trace —
+ * before this, a killed helper meant the log stayed silent and the failure was
+ * indistinguishable from "no restart was requested".
+ */
+function noteRestart(log, text) {
+  try {
+    appendFileSync(log, `[${new Date().toISOString()}] ${text}\n`)
+  } catch {
+    /* a log we cannot write must never fail the restart itself */
   }
-  if (platform === 'darwin') {
-    return p.join(home, 'Library', 'Logs', 'dsh-update-manager', 'restart.log')
+}
+
+/**
+ * Write the helper script next to the restart log (content-addressed, so an
+ * unchanged file is not rewritten). Returns the path, or null when the plugin
+ * log directory is not writable — the caller then falls back to `-e`.
+ */
+export function ensureRestartHelperFile(logPath) {
+  const file = path.join(path.dirname(logPath), RESTART_HELPER_FILE)
+  const source = `${RESTART_HELPER_BANNER}\n${RESTART_HELPER}\n`
+  try {
+    if (existsSync(file) && readFileSync(file, 'utf8') === source) return file
+    writeFileSync(file, source)
+    return file
+  } catch {
+    return null
   }
-  if (platform === 'win32') {
-    const base = env.LOCALAPPDATA ?? p.join(home, 'AppData', 'Local')
-    return p.join(base, 'dsh-update-manager', 'restart.log')
-  }
-  return p.join(home, '.local', 'state', 'dsh-update-manager', 'restart.log')
 }
 
 /**
@@ -1080,22 +1241,27 @@ export function spawnRestartHelper({ pid, cwd, log, command, backoffMs, budgetMs
     : RESTART_BACKOFF_MS
   const budget = Number.isFinite(Number(budgetMs)) ? Math.max(0, Number(budgetMs)) : RESTART_BUDGET_MS
   const probe = Number.isFinite(Number(probeMs)) ? Math.max(0, Number(probeMs)) : RESTART_PROBE_MS
+  const tail = [
+    String(pid),
+    cwd,
+    log,
+    String(RESTART_GRACE_MS),
+    String(probe),
+    backoff.join(','),
+    String(budget),
+    ...command,
+  ]
+  const helperFile = ensureRestartHelperFile(log)
   const child = spawn(
     process.execPath,
-    [
-      '-e',
-      RESTART_HELPER,
-      String(pid),
-      cwd,
-      log,
-      String(RESTART_GRACE_MS),
-      String(probe),
-      backoff.join(','),
-      String(budget),
-      ...command,
-    ],
+    helperFile === null ? ['-e', RESTART_HELPER, ...tail] : [helperFile, ...tail],
     { detached: true, stdio: 'ignore', windowsHide: true, env },
   )
+  // An unreferenced, ignored-stdio child reports a failed spawn only through
+  // this event; without a listener it would be an uncaught exception.
+  child.once('error', (error) => {
+    noteRestart(log, `restart helper: spawn error ${String(error?.message ?? error)}`)
+  })
   child.unref()
   return child
 }
@@ -1235,12 +1401,33 @@ export async function restartPlan(request = {}, host = {}, options = {}) {
  * @returns the public restart facts plus the composition's bounded exit.
  */
 export async function restartVersion(ctx, request = {}, state = {}) {
+  const log = restartLogPath()
+  let logReady = false
+  try {
+    await mkdir(path.dirname(log), { recursive: true })
+    const info = await stat(log).catch(() => null)
+    if (info !== null && info.size > 2 * 1024 * 1024) await writeFile(log, '')
+    logReady = true
+  } catch {
+    logReady = false
+  }
+  /** One line per decision, so a restart that never launched is still visible. */
+  const note = (text) => {
+    if (logReady) noteRestart(log, text)
+  }
+
   // An upgrade owns the install directory until npm exits; a restart inside
   // that window boots a half-written tree.
   const refusal = restartRefusal({ upgrading: state.upgrading ?? upgrading, restarting: state.restarting ?? restarting })
-  if (refusal !== null) return refusal
+  if (refusal !== null) {
+    note(`restart: refused ${refusal.error}${refusal.detail === undefined ? '' : ` ${refusal.detail}`}`)
+    return refusal
+  }
   const exit = ctx?.appExit ?? ctx?.get?.('appExit')
-  if (typeof exit !== 'function') return { ok: false, error: 'unsupported-host' }
+  if (typeof exit !== 'function') {
+    note('restart: refused unsupported-host (the composition provides no appExit)')
+    return { ok: false, error: 'unsupported-host' }
+  }
   const plan = await restartPlan(request, {
     argv: process.argv,
     execPath: process.execPath,
@@ -1250,22 +1437,23 @@ export async function restartVersion(ctx, request = {}, state = {}) {
     appArgs: typeof ctx?.cmdlineArgs?.get === 'function' ? ctx.cmdlineArgs.get() : [],
     electron: process.versions?.electron !== undefined,
   })
-  if (!plan.ok) return plan
-
-  const log = restartLogPath()
-  try {
-    await mkdir(path.dirname(log), { recursive: true })
-    const info = await stat(log).catch(() => null)
-    if (info !== null && info.size > 2 * 1024 * 1024) await writeFile(log, '')
-  } catch {
-    return { ok: false, error: 'log-unavailable' }
+  if (!plan.ok) {
+    note(
+      `restart: plan failed ${plan.error}${plan.installDirectory === undefined ? '' : ` (${plan.installDirectory})`}`,
+    )
+    return plan
   }
+  if (!logReady) return { ok: false, error: 'log-unavailable' }
 
   restarting = { target: plan.target, version: plan.version, log }
+  note(`restart: spawning helper for ${plan.target}@${plan.version} pid=${plan.pid}`)
+  note(`restart: helper command ${plan.command.map(String).join(' ')}`)
   try {
-    spawnRestartHelper({ pid: plan.pid, cwd: plan.cwd, log, command: plan.command })
+    const child = spawnRestartHelper({ pid: plan.pid, cwd: plan.cwd, log, command: plan.command })
+    note(`restart: helper spawned pid=${child.pid ?? 'unknown'}`)
   } catch (error) {
     restarting = null
+    note(`restart: helper spawn failed ${String(error?.message ?? error)}`)
     return { ok: false, error: 'spawn-failed', detail: String(error?.message ?? error) }
   }
   return {
@@ -2233,22 +2421,26 @@ async function removeCacheEntries(root, versions) {
 
 /**
  * Delete dsh versions: their `_npx` install directories and their cache
- * entries. Refuses the newest installed version and the running one.
+ * entries. Refuses the running version, and the newest installed npx version
+ * only while no global npm install can replace it.
  * @param request.mode - `version` (install plus cache) or `cache` (cache only).
  * @param request.versions - exact versions to remove.
+ * @param options.globalRoots - global node_modules directories to scan;
+ *   defaults to this platform's (the probe pins it to a temp root).
  */
-export async function deleteVersions(request = {}) {
+export async function deleteVersions(request = {}, options = {}) {
   const mode = request.mode === 'cache' ? 'cache' : 'version'
   const requested = Array.isArray(request.versions) ? request.versions.filter((value) => typeof value === 'string') : []
   if (requested.length === 0) return { ok: false, error: 'no-version' }
 
-  const scan = await scanAll({ measure: false })
+  const scan = await scanAll({ measure: false, globalRoots: options.globalRoots })
+  const npmInstalled = scan.npmInstalled === true
   const wanted = new Set(requested)
   const refused = []
   const accepted = []
   for (const row of scan.rows) {
     if (!wanted.has(row.version)) continue
-    if (row.latest) {
+    if (row.latest && !npmInstalled) {
       refused.push({ version: row.version, reason: 'latest' })
       continue
     }
